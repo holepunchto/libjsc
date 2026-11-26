@@ -1094,10 +1094,15 @@ js_create_snapshot(uv_loop_t *loop, js_platform_t *platform, const js_snapshot_o
 }
 
 int
-js_take_snapshot(js_env_t *env, void **data, size_t *len) {
+js_take_snapshot(js_env_t *env, const void **data, size_t *len, js_snapshot_t **result) {
   js_throw_error(env, NULL, "Unsupported operation");
 
   return js__error(env);
+}
+
+int
+js_release_snapshot(js_snapshot_t *snapshot) {
+  return -1;
 }
 
 int
@@ -1371,10 +1376,15 @@ js_prepare_script_with_code_cache(js_env_t *env, const char *file, size_t len, i
 }
 
 int
-js_create_script_code_cache(js_env_t *env, js_script_t *script, void **data, size_t *len) {
+js_create_script_code_cache(js_env_t *env, js_script_t *script, const void **data, size_t *len, js_code_cache_t **result) {
   js_throw_error(env, NULL, "Unsupported operation");
 
   return js__error(env);
+}
+
+int
+js_release_code_cache(js_code_cache_t *cache) {
+  return -1;
 }
 
 int
@@ -1464,7 +1474,7 @@ js_create_module_with_code_cache(js_env_t *env, const char *name, size_t len, in
 }
 
 int
-js_create_module_code_cache(js_env_t *env, js_module_t *module, void **data, size_t *len) {
+js_create_module_code_cache(js_env_t *env, js_module_t *module, const void **data, size_t *len, js_code_cache_t **result) {
   js_throw_error(env, NULL, "Unsupported operation");
 
   return js__error(env);
@@ -3055,7 +3065,7 @@ js_compile_function_with_code_cache(js_env_t *env, const char *name, size_t name
 }
 
 int
-js_create_function_code_cache(js_env_t *env, js_value_t *function, void **data, size_t *len) {
+js_create_function_code_cache(js_env_t *env, js_value_t *function, const void **data, size_t *len, js_code_cache_t **result) {
   js_throw_error(env, NULL, "Unsupported operation");
 
   return js__error(env);
