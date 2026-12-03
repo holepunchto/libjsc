@@ -105,6 +105,9 @@ struct js_env_s {
 
     js_unhandled_rejection_cb unhandled_rejection;
     void *unhandled_rejection_data;
+
+    js_stack_emptied_cb stack_emptied;
+    void *stack_emptied_data;
   } callbacks;
 
   struct {
@@ -695,14 +698,28 @@ js__propagate_exception(js_env_t *env) {
   return js__error(env);
 }
 
+static inline void
+js__on_stack_emptied(js_env_t *env) {
+  if (env->callbacks.stack_emptied == NULL) return;
+
+  env->callbacks.stack_emptied(env, env->callbacks.stack_emptied_data);
+}
+
 // JavaScriptCore drains the microtask queue only after it has stored the
 // exception thrown by the outermost call, so that exception is kept apart from
 // any that the microtasks leave pending.
 static inline int
 js__propagate_call_exception(js_env_t *env, JSValueRef exception) {
+  // Handling the exception of a terminated call resets the termination.
+  bool terminated = env->terminated;
+
   env->exception = exception;
 
-  return js__propagate_exception(env);
+  int err = js__propagate_exception(env);
+
+  if (env->depth == 0 && !terminated) js__on_stack_emptied(env);
+
+  return err;
 }
 
 static inline void
@@ -720,6 +737,8 @@ js__clear_termination_exception(js_env_t *env) {
 
     JSStringRelease(noop);
   }
+
+  if (env->depth == 0 && !env->terminated) js__on_stack_emptied(env);
 }
 
 // Report an exception from a function that can be called with an exception
@@ -998,6 +1017,9 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
   env->callbacks.unhandled_rejection = NULL;
   env->callbacks.unhandled_rejection_data = NULL;
 
+  env->callbacks.stack_emptied = NULL;
+  env->callbacks.stack_emptied_data = NULL;
+
   env->classes.global = global;
 
   env->classes.wrap = JSClassCreate(&(JSClassDefinition){
@@ -1117,6 +1139,14 @@ int
 js_on_unhandled_rejection(js_env_t *env, js_unhandled_rejection_cb cb, void *data) {
   env->callbacks.unhandled_rejection = cb;
   env->callbacks.unhandled_rejection_data = data;
+
+  return 0;
+}
+
+int
+js_on_stack_emptied(js_env_t *env, js_stack_emptied_cb cb, void *data) {
+  env->callbacks.stack_emptied = cb;
+  env->callbacks.stack_emptied_data = data;
 
   return 0;
 }
@@ -1919,7 +1949,8 @@ js_define_properties(js_env_t *env, js_value_t *object, js_property_descriptor_t
 
     env->depth--;
 
-    if (env->exception) return js__propagate_exception(env);
+    if (env->exception) return js__propagate_call_exception(env, env->exception);
+    else js__clear_termination_exception(env);
   }
 
   return 0;
@@ -3832,7 +3863,8 @@ js_coerce_to_number(js_env_t *env, js_value_t *value, js_value_t **result) {
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
+  else js__clear_termination_exception(env);
 
   *result = (js_value_t *) number;
 
@@ -3851,7 +3883,8 @@ js_coerce_to_string(js_env_t *env, js_value_t *value, js_value_t **result) {
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
+  else js__clear_termination_exception(env);
 
   JSValueRef string = JSValueMakeString(env->context, ref);
 
@@ -3930,7 +3963,8 @@ js_instanceof(js_env_t *env, js_value_t *object, js_value_t *constructor, bool *
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
+  else js__clear_termination_exception(env);
 
   return 0;
 }
@@ -5165,7 +5199,7 @@ js_get_array_elements(js_env_t *env, js_value_t *array, js_value_t **elements, s
     if (env->exception) {
       env->depth--;
 
-      return js__propagate_exception(env);
+      return js__propagate_call_exception(env, env->exception);
     }
 
     elements[i] = (js_value_t *) value;
@@ -5176,6 +5210,8 @@ js_get_array_elements(js_env_t *env, js_value_t *array, js_value_t **elements, s
   }
 
   env->depth--;
+
+  js__clear_termination_exception(env);
 
   if (result) *result = written;
 
@@ -5194,11 +5230,13 @@ js_set_array_elements(js_env_t *env, js_value_t *array, js_value_t *const elemen
     if (env->exception) {
       env->depth--;
 
-      return js__propagate_exception(env);
+      return js__propagate_call_exception(env, env->exception);
     }
   }
 
   env->depth--;
+
+  js__clear_termination_exception(env);
 
   return 0;
 }
@@ -5253,7 +5291,7 @@ js__set_integrity_level(js_env_t *env, js_value_t *object, const char *method) {
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   return 0;
@@ -5283,7 +5321,7 @@ js_get_property_names(js_env_t *env, js_value_t *object, js_value_t **result) {
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   size_t len = JSPropertyNameArrayGetCount(properties);
@@ -5337,7 +5375,7 @@ js_get_property(js_env_t *env, js_value_t *object, js_value_t *key, js_value_t *
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) {
@@ -5359,7 +5397,7 @@ js_has_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *result
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5377,7 +5415,7 @@ js_has_own_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *re
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5395,7 +5433,7 @@ js_set_property(js_env_t *env, js_value_t *object, js_value_t *key, js_value_t *
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   return 0;
@@ -5411,7 +5449,7 @@ js_delete_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *res
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5433,7 +5471,7 @@ js_get_named_property(js_env_t *env, js_value_t *object, const char *name, js_va
 
   JSStringRelease(ref);
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) {
@@ -5459,7 +5497,7 @@ js_has_named_property(js_env_t *env, js_value_t *object, const char *name, bool 
 
   JSStringRelease(ref);
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5481,7 +5519,7 @@ js_set_named_property(js_env_t *env, js_value_t *object, const char *name, js_va
 
   JSStringRelease(ref);
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   return 0;
@@ -5501,7 +5539,7 @@ js_delete_named_property(js_env_t *env, js_value_t *object, const char *name, bo
 
   JSStringRelease(ref);
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5519,7 +5557,7 @@ js_get_element(js_env_t *env, js_value_t *object, uint32_t index, js_value_t **r
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) {
@@ -5543,7 +5581,7 @@ js_has_element(js_env_t *env, js_value_t *object, uint32_t index, bool *result) 
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
@@ -5561,7 +5599,7 @@ js_set_element(js_env_t *env, js_value_t *object, uint32_t index, js_value_t *va
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   return 0;
@@ -5579,7 +5617,7 @@ js_delete_element(js_env_t *env, js_value_t *object, uint32_t index, bool *resul
 
   env->depth--;
 
-  if (env->exception) return js__propagate_exception(env);
+  if (env->exception) return js__propagate_call_exception(env, env->exception);
   else js__clear_termination_exception(env);
 
   if (result) *result = value;
